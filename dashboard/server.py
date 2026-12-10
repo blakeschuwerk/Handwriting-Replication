@@ -1245,6 +1245,19 @@ def _resheet_doc(name, old, new):
     for b in document.get("boxes") or []:
         px = [old.point(float(b[v]), float(b[u]))
               for v, u in (("v0", "u0"), ("v0", "u1"), ("v1", "u1"), ("v1", "u0"))]
+        # Text size is in line heights too, and a snap changes what one line
+        # height is (page/30 before, the gap between two blanks after). Keep
+        # the writing the same size on the photo: without this a snap grew a
+        # box's handwriting by a third and pushed its last words into overflow.
+        if b.get("size"):
+            cx = sum(p[0] for p in px) / 4.0
+            cy = sum(p[1] for p in px) / 4.0
+            uo, vo = old.uv(cx, cy)
+            un, vn = new.uv(cx, cy)
+            so = old.spacing_px(float(vo[0]), float(uo[0]))
+            sn = new.spacing_px(float(vn[0]), float(un[0]))
+            if so > 0 and sn > 0:
+                b["size"] = float(b["size"]) * so / sn
         us, vs = [], []
         for x, y in px:
             u, v = new.uv(x, y)
@@ -1597,7 +1610,27 @@ def _rebuild_text(document):
     return "".join(out)
 
 
+def _ensure_box_rules(name, document, sheet):
+    """Find the printed line for any box that has never looked for one.
+
+    Boxes drawn before boxes knew about printed lines carry no ``rules`` key,
+    and only searching when a box moved meant they kept writing in a straight
+    stack until someone happened to nudge them. A box that has searched and
+    found nothing stores an empty list, so this runs once per box.
+    """
+    st = _PAPER.get(name)
+    if st is None:
+        return False
+    changed = False
+    for b in document.get("boxes") or []:
+        if "rules" not in b:
+            b["rules"] = _box_rules(name, st, sheet, b)
+            changed = True
+    return changed
+
+
 def _sync_and_reflow(name, document, sheet, generate=True, log=None):
+    _ensure_box_rules(name, document, sheet)
     style, ckpt = _doc_style(document)
     if generate:
         _doc.ensure_words(document, str(WORDS), style=style, ckpt=ckpt, log=log)
@@ -1619,8 +1652,11 @@ def doc_get(name: str):
     # read looked harmless but made reads and writes disagree: the view showed a
     # freshly reflowed page while the stored positions were the old ones, so the
     # next edit appeared to move everything back.
-    if any(w.get("placed") is None and not w.get("overflow") for w in document["words"]):
+    fresh = _ensure_box_rules(name, document, st["sheet"])
+    if fresh or any(w.get("placed") is None and not w.get("overflow")
+                    for w in document["words"]):
         _doc.reflow(document, st["sheet"])
+        _doc.reflow_boxes(document, st["sheet"])
         _doc.save(str(_doc_path(name)), document)
     return doc_view(document, st["sheet"])
 
@@ -1760,6 +1796,16 @@ async def doc_box(payload: dict):
                                    or any(payload.get(k) is not None
                                           for k in ("u0", "v0", "u1", "v1"))):
                 b["rules"] = _box_rules(name, st, sheet, b)
+                # A new box over two or more blanks writes at the size those
+                # blanks are spaced for. The default came from the box's own
+                # height, which over a pair of lines is the whole gap, so
+                # the second row's capitals ran up into the first row.
+                if op == "create" and len(b["rules"]) >= 2 and not payload.get("size"):
+                    vs = [r[0] for r in _doc._box_rules(
+                        b, sheet, (float(b["u0"]) + float(b["u1"])) / 2.0)]
+                    gap = min(abs(b2 - a2) for a2, b2 in zip(vs, vs[1:]))
+                    if gap > 1e-3:
+                        b["size"] = max(0.3, min(b["size"], 0.7 * gap))
     _sync_and_reflow(name, document, sheet, generate=False)
     out = doc_view(document, sheet)
     out["box_id"] = bid
