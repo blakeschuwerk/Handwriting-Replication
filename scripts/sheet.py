@@ -81,7 +81,7 @@ class Sheet:
 
     def __init__(self, M, c1, c2, u_left, u_right, i_first, n_lines,
                  size, spacing_hint=0.0, margin_x=None, crop=None,
-                 from_corners=False):
+                 from_corners=False, rows=None):
         self.M = np.asarray(M, float).reshape(3, 3)   # normalised image -> page
         self.Minv = np.linalg.inv(self.M)
         self.c1, self.c2 = float(c1), float(c2)
@@ -104,6 +104,47 @@ class Sheet:
         # than inferred from ruling. There is no ink to score such a sheet
         # against, so the fit checks must not judge it.
         self.from_corners = bool(from_corners)
+        # Writing lines at irregular heights, for a printed worksheet: each is
+        # [v, u0, u1] in page space, top to bottom. A worksheet's answer blanks
+        # sit wherever the questions put them, so no lattice describes them --
+        # but they are still straight lines on one flat sheet, so a single
+        # homography makes every one of them level. Line index k means rows[k];
+        # past either end the rows carry on at one line height apart, which is
+        # what lets "bottom +" add a line under the last blank.
+        # None means the ordinary lattice, where line i is simply v = i.
+        self.rows = None if not rows else [[float(a), float(b), float(c)]
+                                           for a, b, c in rows]
+
+    # -- line index <-> page v ----------------------------------------------
+    # Everything that asks "where is line i" goes through these, so a sheet of
+    # irregular rows and a ruled lattice look the same to the rest of the code.
+    # Word geometry *around* a line (its height, its drift) stays in raw page
+    # units either way, which is why a word on a worksheet blank is the same
+    # size as one on ruled paper rather than stretched to the gap above it.
+
+    def row_v(self, i):
+        """Page v of line ``i``."""
+        if not self.rows:
+            return float(i)
+        n = len(self.rows)
+        k = int(np.clip(round(float(i)), 0, n - 1))
+        return self.rows[k][0] + (float(i) - k)
+
+    def line_frac(self, v):
+        """Page v -> fractional line index: the inverse of row_v."""
+        if not self.rows:
+            return float(v)
+        vs = np.array([r[0] for r in self.rows])
+        k = int(np.argmin(np.abs(vs - float(v))))
+        if k == 0 and v < vs[0]:
+            return float(v) - vs[0]
+        if k == len(vs) - 1 and v > vs[-1]:
+            return k + float(v) - vs[-1]
+        return k + (float(v) - vs[k])
+
+    def line_of(self, v):
+        """Page v -> the line it is on."""
+        return int(round(self.line_frac(v)))
 
     # -- bow ---------------------------------------------------------------
 
@@ -202,6 +243,7 @@ class Sheet:
         (_, v_tl), (_, v_tr), (_, v_br), (_, v_bl) = q
 
         def whole_line_inside(i):
+            i = self.row_v(i)
             for a, b in ((v_tl, v_bl), (v_tr, v_br)):   # left edge, right edge
                 if abs(b - a) < 1e-9:
                     if abs(i - a) > 1e-9:
@@ -213,7 +255,8 @@ class Sheet:
             return True
 
         vs = (v_tl, v_tr, v_br, v_bl)
-        lo, hi = int(np.floor(min(vs))) - 1, int(np.ceil(max(vs))) + 1
+        lo = int(np.floor(self.line_frac(min(vs)))) - 1
+        hi = int(np.ceil(self.line_frac(max(vs)))) + 1
         ok = [i for i in range(lo, hi + 1) if whole_line_inside(i)]
         if not ok:
             return None
@@ -229,7 +272,15 @@ class Sheet:
         """
         q = self.crop_uv()
         if q is None:
+            if self.rows:
+                # Each printed blank starts and stops where it was printed.
+                r = self.rows[int(np.clip(round(float(i)), 0, len(self.rows) - 1))]
+                # The corner handles still narrow the writing area; they just
+                # cannot widen a blank past where it was printed.
+                lo, hi = max(r[1], self.u_left), min(r[2], self.u_right)
+                return (lo, hi) if hi - lo > 1e-6 else (r[1], r[2])
             return self.u_left, self.u_right
+        i = self.row_v(i)
 
         def cross(a, b, v):
             (u0, v0), (u1, v1) = a, b
@@ -245,13 +296,14 @@ class Sheet:
     def polyline_at(self, i, n=24):
         lo, hi = self.u_range(i)
         u = np.linspace(lo, hi, n)
-        x, y = self.xy(np.full(n, float(i)), u)
+        x, y = self.xy(np.full(n, self.row_v(i)), u)
         return np.stack([x, y], 1)
 
     def line_bounds(self, i):
         """Pixel endpoints of one rule across the writing area."""
         lo, hi = self.u_range(i)
-        x, y = self.xy(np.array([float(i), float(i)]), np.array([lo, hi]))
+        v = self.row_v(i)
+        x, y = self.xy(np.array([v, v]), np.array([lo, hi]))
         return (float(x[0]), float(y[0])), (float(x[1]), float(y[1]))
 
     def shift_u(self, d):
@@ -261,6 +313,10 @@ class Sheet:
         self.Minv = np.linalg.inv(self.M)
         self.u_left += d
         self.u_right += d
+        if self.rows:
+            for r in self.rows:
+                r[1] += d
+                r[2] += d
         return self
 
     def sample(self, img, i_grid, u_grid):
@@ -287,6 +343,7 @@ class Sheet:
             "margin_x": self.margin_x,
             "crop": self.crop,
             "from_corners": self.from_corners,
+            "rows": self.rows,
         }
 
     @staticmethod
@@ -294,7 +351,7 @@ class Sheet:
         return Sheet(d["M"], d["bow"][0], d["bow"][1], d["u_left"], d["u_right"],
                      d["i_first"], d["n_lines"], d["size"],
                      d.get("spacing_hint", 0.0), d.get("margin_x"), d.get("crop"),
-                     d.get("from_corners", False))
+                     d.get("from_corners", False), d.get("rows"))
 
     def __repr__(self):
         return (f"Sheet(lines={self.n_lines} from {self.i_first}, "
@@ -336,6 +393,87 @@ def sheet_from_corners(corners, size, rows=30.0, aspect=8.5 / 11.0):
     sh = Sheet(M, 0.0, 0.0, 0.0, wu, 0, int(round(hv)) + 1, (W, H),
                from_corners=True)
     sh.spacing_hint = sh.spacing_px(hv / 2.0, wu / 2.0)
+    return sh
+
+
+def sheet_from_lines(lines, size, base, max_unit=1.6, rounds=5):
+    """Fit a sheet to a worksheet's printed answer lines.
+
+    The lines are what the paper actually says about its own perspective. They
+    are all straight and all parallel on the real sheet, so the homography that
+    makes every one of them level *is* the page's perspective -- which is the
+    same inverse that ruled paper gets, just fitted to lines at irregular
+    heights instead of a lattice.
+
+    ``lines`` are dicts with pixel endpoints ``p0``/``p1`` (printed_lines).
+    ``base`` is the sheet in use now; it only seeds each line's height, so the
+    fit starts near the answer instead of having to find the gauge.
+
+    The heights themselves are unknowns, not inputs: each round fits the
+    homography with every line's height held fixed, then moves each height to
+    where the new homography says that line is. Five rounds settle it.
+
+    The line height is then set to the closest pair of blanks when they are
+    close enough to be one answer's lines, so "size x line spacing" means the
+    same thing it does on ruled paper. A sheet whose blanks are all far apart
+    keeps the page-corners unit instead -- the gap there includes a question,
+    and writing that tall would fill it.
+    """
+    if not lines:
+        raise ValueError("no printed lines to fit")
+    W, H = int(size[0]), int(size[1])
+    nrm = Norm(W, H)
+    xs, ys, lab = [], [], []
+    for k, d in enumerate(lines):
+        (x0, y0), (x1, y1) = d["p0"], d["p1"]
+        t = np.linspace(0.0, 1.0, 24)
+        xs.append(x0 + (x1 - x0) * t)
+        ys.append(y0 + (y1 - y0) * t)
+        lab.append(np.full(24, k))
+    xs, ys, lab = np.concatenate(xs), np.concatenate(ys), np.concatenate(lab)
+    xn, yn = nrm.to(xs, ys)
+    n = len(lines)
+
+    _, v0 = base.uv(xs, ys)
+    heights = np.array([np.median(v0[lab == k]) for k in range(n)])
+    p_v = None
+    if n == 1:
+        # One line fixes its own slope but not the perspective; keep the base
+        # sheet's projective part and only level the line.
+        h = base.M
+        p_v = np.array([h[1, 0], h[1, 1], h[1, 2], h[2, 0], h[2, 1]]) / h[2, 2]
+    for _ in range(rounds if n > 1 else 0):
+        p_v, _r, _inl = _fit_v_row(xn, yn, heights[lab])
+        pred = (p_v[0] * xn + p_v[1] * yn + p_v[2]) / (p_v[3] * xn + p_v[4] * yn + 1.0)
+        heights = np.array([np.median(pred[lab == k]) for k in range(n)])
+
+    # One line height: the tightest gap between consecutive blanks, if that
+    # gap looks like two lines of one answer rather than a question between.
+    order = np.argsort(heights)
+    gaps = np.diff(heights[order])
+    unit = 1.0
+    if len(gaps) and 0.2 < gaps.min() < max_unit:
+        unit = float(gaps.min())
+    if n > 1:
+        # rescale so v counts line heights from the first blank
+        h0, h1, h2, h6, h7 = p_v
+        v_top = float(heights[order[0]])
+        p_v = np.array([(h0 - v_top * h6) / unit, (h1 - v_top * h7) / unit,
+                        (h2 - v_top) / unit, h6, h7])
+    M = _u_row(p_v, 0.0)
+    sh = Sheet(M, 0.0, 0.0, 0.0, 1.0, 0, 1, (W, H), from_corners=True)
+    rows = []
+    for k in order:
+        d = lines[int(k)]
+        u, v = sh.uv(np.array([d["p0"][0], d["p1"][0]]),
+                     np.array([d["p0"][1], d["p1"][1]]))
+        rows.append([float(np.mean(v)), float(min(u)), float(max(u))])
+    sh.rows = rows
+    sh.u_left = min(r[1] for r in rows)
+    sh.u_right = max(r[2] for r in rows)
+    sh.i_first, sh.n_lines = 0, len(rows)
+    mid = rows[len(rows) // 2]
+    sh.spacing_hint = sh.spacing_px(mid[0], (mid[1] + mid[2]) / 2.0)
     return sh
 
 

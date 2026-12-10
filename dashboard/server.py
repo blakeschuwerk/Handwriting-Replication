@@ -1079,6 +1079,7 @@ sys.path.insert(0, str(SCRIPTS))
 import paper as _paper          # noqa: E402
 import render_page as _render_page  # noqa: E402
 import sheet as _sheetmod       # noqa: E402
+import printed_lines as _printed    # noqa: E402
 
 _PAPER = {}   # name -> {sheet, obs, flat, mtime}
 
@@ -1199,6 +1200,62 @@ def _build_paper_state(name, path, mt, rebuild):
         return st
 
 
+def _printed_lines(name, st):
+    """Every printed line on this photo, found once and kept with its state.
+
+    Text boxes look these up on every drag event, so they have to be a list
+    lookup rather than a detection -- detection itself is ~0.2s plus reading
+    the photo, which is fine once and not fine per pointermove.
+    """
+    if st.get("printed") is None:
+        st["printed"] = _printed.detect(_paper.load_photo(str(_paper_path(name))))
+    return st["printed"]
+
+
+def _geom(st, sh):
+    """The overlay geometry, with a hand-built sheet exempt from ink scoring.
+
+    Same rule as /api/paper/detect: a sheet the user built (page corners, or
+    snapped to a worksheet's printed lines) is measured against blue ruling it
+    does not have, so the "poor fit" verdict would nag forever.
+    """
+    out = _paper.sheet_json(sh, st["flat"], obs=st.get("obs"))
+    manual = bool(getattr(sh, "from_corners", False))
+    out["manual"] = manual
+    if manual and out.get("fit"):
+        out["fit"]["poor"] = False
+    return out
+
+
+def _resheet_doc(name, old, new):
+    """Keep the document where it was on the photo when the sheet is refitted.
+
+    Boxes are stored in page space, so swapping the homography under them
+    would slide every box (and its writing) somewhere else on the photo. Their
+    corners are carried across in pixels instead, then everything is laid out
+    again so flowing text lands on the new lines.
+    """
+    path = _doc_path(name)
+    if not path.exists():
+        return
+    try:
+        document = _doc.load(str(path))
+    except Exception:
+        return
+    for b in document.get("boxes") or []:
+        px = [old.point(float(b[v]), float(b[u]))
+              for v, u in (("v0", "u0"), ("v0", "u1"), ("v1", "u1"), ("v1", "u0"))]
+        us, vs = [], []
+        for x, y in px:
+            u, v = new.uv(x, y)
+            us.append(float(u[0])); vs.append(float(v[0]))
+        b["u0"], b["u1"], b["v0"], b["v1"] = min(us), max(us), min(vs), max(vs)
+    document["sheet"] = new.to_json()
+    _doc.reflow(document, new)
+    _doc.reflow_boxes(document, new)
+    _doc.save(str(path), document)
+
+
 @app.get("/api/paper/detect")
 def paper_detect(name: str, rebuild: bool = False):
     """Ruled-line geometry for the overlay."""
@@ -1252,12 +1309,14 @@ async def paper_adjust(payload: dict):
     if payload.get("page_corners"):
         pc = [[float(x), float(y)] for x, y in payload["page_corners"]]
         rows = float(payload.get("rows") or 30.0)
+        old = st["sheet"]
         sh = _sheetmod.sheet_from_corners(pc, sh.size, rows=rows)
         st["sheet"] = sh
         st["undetected"] = False
         st["manual"] = True
         _remember_sheet(name, sh)
-        return _paper.sheet_json(sh, st["flat"], obs=None)
+        _resheet_doc(name, old, sh)
+        return _geom(st, sh)
 
     # Free shape: the four corners are kept exactly where they were put, and
     # the writing area becomes that quadrilateral rather than a page-space
@@ -1282,7 +1341,8 @@ async def paper_adjust(payload: dict):
         for x, y in quad:
             u, v = sh.uv(float(x), float(y))
             us.append(float(u[0]))
-            vs.append(float(v[0]))
+            # as a line index: on a worksheet the lines are not at v = 0, 1, 2
+            vs.append(sh.line_frac(float(v[0])))
         # corners are TL, TR, BR, BL
         corner = payload.get("corner")
         i0 = int(round(min(vs[0], vs[1])))
@@ -1311,7 +1371,7 @@ async def paper_adjust(payload: dict):
 
     if payload.get("margin_x") is not None:
         mx = float(payload["margin_x"])
-        my = sh.point(sh.i_first + sh.n_lines // 2, sh.u_right / 2)[1]
+        my = sh.point(sh.row_v(sh.i_first + sh.n_lines // 2), sh.u_right / 2)[1]
         u, _ = sh.uv(mx, my)
         sh.shift_u(-float(u[0]))
         sh.u_left = 0.0
@@ -1326,6 +1386,36 @@ async def paper_adjust(payload: dict):
     if payload.get("add_bottom"):
         sh.n_lines += int(payload["add_bottom"])
     sh.n_lines = max(1, sh.n_lines)
+
+    if payload.get("resnap") and (st.get("obs") is None or sh.rows):
+        # A printed worksheet: there is no blue ruling, so there are no rule
+        # observations to refit against -- which is what used to make this a
+        # 500 (len(None)). Snap to the printed answer lines instead. A free
+        # shape still says which part of the page to look at.
+        old = st["sheet"]
+        try:
+            found = _printed.answer_lines(_printed_lines(name, st))
+            if sh.crop:
+                import cv2 as _cv2, numpy as _np
+                poly = _np.array(sh.crop, _np.float32)
+                def _in(d):
+                    xm = (d["p0"][0] + d["p1"][0]) / 2.0
+                    ym = (d["p0"][1] + d["p1"][1]) / 2.0
+                    return _cv2.pointPolygonTest(poly, (xm, ym), False) >= 0
+                found = [d for d in found if _in(d)] or found
+            if not found:
+                return {"error": "no printed answer lines found on this page"}
+            sh = _sheetmod.sheet_from_lines(found, sh.size, old)
+        except Exception as exc:
+            return {"error": f"snap failed: {str(exc)[:300]}"}
+        st["sheet"] = sh
+        st["undetected"] = False
+        st["manual"] = True
+        _remember_sheet(name, sh)
+        _resheet_doc(name, old, sh)
+        out = _geom(st, sh)
+        out["snapped"] = len(found)
+        return out
 
     if payload.get("resnap"):
         keep = (sh.u_left, sh.u_right, sh.i_first, sh.n_lines, sh.margin_x, sh.crop)
@@ -1354,7 +1444,7 @@ async def paper_adjust(payload: dict):
 
     st["sheet"] = sh
     _remember_sheet(name, sh)
-    return _paper.sheet_json(sh, st["flat"], obs=st.get("obs"))
+    return _geom(st, sh)
 
 
 # ---- editable document -----------------------------------------------------
@@ -1662,10 +1752,32 @@ async def doc_box(payload: dict):
             for k in ("u0", "v0", "u1", "v1", "size"):
                 if payload.get(k) is not None:
                     b[k] = float(payload[k])
+    # Any change to where a box is means looking again for the printed line it
+    # is meant to write on -- in it, or just under or over it. Kept in pixels.
+    if op in ("create", "move", "update"):
+        for b in document["boxes"]:
+            if b["id"] == bid and (op != "update" or payload.get("px")
+                                   or any(payload.get(k) is not None
+                                          for k in ("u0", "v0", "u1", "v1"))):
+                b["rules"] = _box_rules(name, st, sheet, b)
     _sync_and_reflow(name, document, sheet, generate=False)
     out = doc_view(document, sheet)
     out["box_id"] = bid
     return out
+
+
+def _box_rules(name, st, sheet, b):
+    """Pixel endpoints of the printed line(s) a box should write on."""
+    u0, u1 = sorted((float(b["u0"]), float(b["u1"])))
+    v0, v1 = sorted((float(b["v0"]), float(b["v1"])))
+    quad = [sheet.point(v0, u0), sheet.point(v0, u1),
+            sheet.point(v1, u1), sheet.point(v1, u0)]
+    try:
+        found = _printed.lines_for_box(_printed_lines(name, st), quad)
+    except Exception as exc:
+        print(f"[box] line search failed: {exc}", flush=True)
+        return []
+    return [[list(d["p0"]), list(d["p1"])] for d in found]
 
 
 @app.post("/api/doc/boxtext")
@@ -1707,10 +1819,10 @@ async def doc_edit(payload: dict):
 
     if op == "pin":
         u, v = sheet.uv(float(payload["x"]), float(payload["y"]))
-        _doc.pin(document, ids, int(round(float(v[0]))), float(u[0]))
+        _doc.pin(document, ids, sheet.line_of(float(v[0])), float(u[0]))
     elif op == "nudge":
         # a pixel delta means nothing to the model; convert it on this side
-        mid = sheet.i_first + sheet.n_lines // 2
+        mid = sheet.row_v(sheet.i_first + sheet.n_lines // 2)
         x0, y0 = sheet.point(mid, sheet.u_right / 2)
         u0, v0 = sheet.uv(x0, y0)
         u1, v1 = sheet.uv(x0 + float(payload.get("dx", 0)),

@@ -671,7 +671,7 @@ def rule_alignment(sheet, response, samples=32):
     offs = []
     for k in range(sheet.n_lines):
         us = np.linspace(sheet.u_left, sheet.u_right, samples)
-        xs, ys = sheet.xy(np.full(samples, float(sheet.i_first + k)), us)
+        xs, ys = sheet.xy(np.full(samples, sheet.row_v(sheet.i_first + k)), us)
         for x, y in zip(xs, ys):
             x, y = int(round(float(x))), int(round(float(y)))
             if not (win < x < W - win and win < y < H - win):
@@ -702,9 +702,13 @@ def sheet_json(sheet, response=None, n_points=24, obs=None):
 
     def guide(side):
         """Left or right edge of the writing area, sampled down the page."""
-        ii = np.linspace(sheet.i_first, sheet.i_first + sheet.n_lines - 1, n_points)
+        if sheet.rows:
+            # one point per printed line: the blanks start in different places
+            ii = np.arange(sheet.i_first, sheet.i_first + sheet.n_lines)
+        else:
+            ii = np.linspace(sheet.i_first, sheet.i_first + sheet.n_lines - 1, n_points)
         us = np.array([sheet.u_range(float(i))[side] for i in ii])
-        x, y = sheet.xy(ii, us)
+        x, y = sheet.xy(np.array([sheet.row_v(i) for i in ii]), us)
         return [[round(float(a), 1), round(float(b), 1)] for a, b in zip(x, y)]
 
     i0, i1 = sheet.i_first, sheet.i_first + sheet.n_lines - 1
@@ -713,8 +717,9 @@ def sheet_json(sheet, response=None, n_points=24, obs=None):
     else:
         lo0, hi0 = sheet.u_range(i0)
         lo1, hi1 = sheet.u_range(i1)
-        corners = [sheet.point(i0, lo0), sheet.point(i0, hi0),
-                   sheet.point(i1, hi1), sheet.point(i1, lo1)]
+        r0, r1 = sheet.row_v(i0), sheet.row_v(i1)
+        corners = [sheet.point(r0, lo0), sheet.point(r0, hi0),
+                   sheet.point(r1, hi1), sheet.point(r1, lo1)]
     out = {
         "sheet": sheet.to_json(),
         "lines": lines,
@@ -728,7 +733,8 @@ def sheet_json(sheet, response=None, n_points=24, obs=None):
         "margin_found": sheet.margin_x is not None,
         "crop": sheet.crop,
         "i_first": sheet.i_first,
-        "spacing": round(sheet.spacing_px(i0 + sheet.n_lines // 2,
+        "rows": bool(sheet.rows),
+        "spacing": round(sheet.spacing_px(sheet.row_v(i0 + sheet.n_lines // 2),
                                           (sheet.u_left + sheet.u_right) / 2), 1),
         "size": list(sheet.size),
     }

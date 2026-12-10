@@ -1611,7 +1611,7 @@ function applyGeom(g) {
   const conf = g.confidence || [];
   // 1.0 == as much ink as a typical rule on this page
   const weak = conf.filter(c => c < 0.35).length;
-  detInfo(`${g.count} ruled lines · spacing ${g.spacing}px`
+  detInfo(`${g.count} ${g.rows ? 'printed answer' : 'ruled'} lines · spacing ${g.spacing}px`
     + (weak ? ` · ${weak} line${weak > 1 ? 's' : ''} with weak ink` : '')
     + (g.margin_found === false && !g.undetected
         ? ' · margin not found — drag the dashed line onto yours' : '')
@@ -1693,7 +1693,17 @@ async function adjust(edit) {
     body: JSON.stringify(body)
   });
   if (!r.ok) { detInfo('adjust failed: HTTP ' + r.status); return; }
-  applyGeom(await r.json());
+  const g = await r.json();
+  // A refused edit (nothing to snap to, say) leaves the page as it was. Going
+  // through applyGeom would treat it as "no geometry" and wipe the overlay.
+  if (g.error) { detInfo(g.error); return; }
+  applyGeom(g);
+  if (g.snapped) {
+    detInfo(`snapped to ${g.snapped} printed answer line${g.snapped > 1 ? 's' : ''}`
+      + ` · spacing ${g.spacing}px`);
+    // The server re-laid the document onto the new lines; show where it went.
+    if (WE.mode === 'words') await loadDoc();
+  }
 }
 
 // photo pixels -> canvas pixels

@@ -306,11 +306,27 @@ def word_quad(doc, sheet, w, o=None):
              + float(w.get("slant", 0.0)))
     lean = math.tan(math.radians(slant)) * s   # how far the top edge leads the foot
 
+    # A flowing word's line is a line index, which on a worksheet maps to the
+    # printed blank it was assigned; a box word's line is already a page v.
+    base = float(line) if w.get("box") else sheet.row_v(line)
     bf = float(w.get("base") or BASELINE_FRAC)
-    v_top = line + dv - bf * s
-    v_bot = line + dv + (1.0 - bf) * s
-    corners = ((v_top, u0 + lean), (v_top, u0 + wu + lean),
-               (v_bot, u0 + wu), (v_bot, u0))
+    v_top = base + dv - bf * s
+    v_bot = base + dv + (1.0 - bf) * s
+    corners = [(v_top, u0 + lean), (v_top, u0 + wu + lean),
+               (v_bot, u0 + wu), (v_bot, u0)]
+
+    # A box written on a printed line: the layout was done with that line
+    # level, and this is the inverse -- turn the word back to the line's own
+    # slope about a point on the line, so its baseline lands on the ink. The
+    # slope is in page space, so the sheet's perspective still applies on top
+    # exactly as it does to every other word.
+    tilt = p.get("tilt")
+    if tilt:
+        pu = float(p.get("pu", u0))
+        c = 1.0 / math.sqrt(1.0 + tilt * tilt)
+        sn = tilt * c
+        corners = [(base + (u - pu) * sn + (v - base) * c,
+                    pu + (u - pu) * c - (v - base) * sn) for v, u in corners]
     return [list(sheet.point(v, u)) for v, u in corners]
 
 
@@ -433,30 +449,90 @@ def reflow_boxes(doc, sheet=None, opts=None):
         # bottom edge -- every word overflowed and the box came out empty. In
         # that case the text sits on the box's bottom edge instead, which is
         # exactly where a blank wants to be written on.
-        v = v0 + step
-        if v > v1:
-            v = v1
-        u, first = u0, True
+        rules = _box_rules(b, sheet, (u0 + u1) / 2.0) if sheet is not None else []
+        if rules:
+            # Written on the printed line(s) the box was drawn over. Each row is
+            # one blank, levelled: its baseline is the blank's height at the
+            # box centre and its words are tipped back onto the blank's slope
+            # in word_quad. Text that outgrows the blanks carries on below the
+            # last one at the box's own line height, on the same slope.
+            def row(r):
+                if r < len(rules):
+                    return rules[r]
+                vl, tl, lo, hi = rules[-1]
+                return vl + (r - len(rules) + 1) * step, tl, lo, hi
+            limit = max(v1, rules[-1][0])
+        else:
+            def row(r):
+                # First baseline one line-height below the top edge, so text
+                # starts at the top of the box. A box drawn round a fill-in
+                # blank is thinner than a whole line, though, and that put the
+                # very first baseline past the bottom edge -- every word
+                # overflowed and the box came out empty. In that case the text
+                # sits on the box's bottom edge instead, which is exactly where
+                # a blank wants to be written on.
+                return min(v0 + step, v1) + r * step, 0.0, u0, u1
+            limit = v1
+        pu = (u0 + u1) / 2.0
+
+        r = 0
+        v, tilt, lo, hi = row(r)
+        u, first = lo, True
         for w in ws:
             if w["nl"] and not first:
-                v += step * int(w["nl"])
-                u = u0
+                r += int(w["nl"])
+                v, tilt, lo, hi = row(r)
+                u = lo
             if w["tabs"]:
                 u += int(w["tabs"]) * ob["tab_em"] * ob["scale"]
             first = False
             width = word_width(w, ob)
-            if u > u0 + 1e-9 and u + width > u1:
-                v += step
-                u = u0
-            if v > v1 + 1e-6:
+            if u > lo + 1e-9 and u + width > hi:
+                r += 1
+                v, tilt, lo, hi = row(r)
+                u = lo
+            if v > limit + 1e-6:
                 w["placed"], w["overflow"] = None, True
                 over += 1
                 continue
             w["placed"] = {"line": v, "u": u}
+            if tilt:
+                w["placed"].update({"tilt": tilt, "pu": pu})
             w["overflow"] = False
             w["orphaned"] = False
             u += width + space
     return over
+
+
+def _box_rules(box, sheet, uc):
+    """The printed lines under a box, in page space, top to bottom.
+
+    Stored on the box as pixel endpoints (``box["rules"]``), because pixels do
+    not move when the sheet is refitted; converted here against whatever the
+    sheet is now. Each comes back as (v at the box centre, slope dv/du, u where
+    writing may start, u where it must stop), with the start and stop being
+    the blank's own ends clipped to the box -- so a box drawn wider than its
+    blank, over the "Name:" label say, still starts writing on the line.
+    """
+    out = []
+    u0, u1 = sorted((float(box["u0"]), float(box["u1"])))
+    for (xa, ya), (xb, yb) in box.get("rules") or []:
+        ua, va = sheet.uv(float(xa), float(ya))
+        ub, vb = sheet.uv(float(xb), float(yb))
+        ua, va, ub, vb = float(ua[0]), float(va[0]), float(ub[0]), float(vb[0])
+        if abs(ub - ua) < 1e-6:
+            continue
+        slope = (vb - va) / (ub - ua)
+        # Distance along the line in the levelled frame is distance in u over
+        # cos -- small, but it keeps the clip on the printed end.
+        k = math.sqrt(1.0 + slope * slope)
+        lo = max(u0, uc + (min(ua, ub) - uc) * k)
+        hi = min(u1, uc + (max(ua, ub) - uc) * k)
+        if hi - lo < 0.5:                   # barely overlaps: use the box
+            lo, hi = u0, u1
+        out.append((va + slope * (uc - ua), slope, lo, hi))
+    out.sort(key=lambda t: t[0])
+    return out
 
 
 def reflow(doc, sheet, opts=None):
